@@ -1,5 +1,6 @@
 [tools]
-node = "20"
+node = "24"
+pnpm = "12.13.0"
 ruby = "3"
 terraform = "1.9.5"
 
