@@ -1,0 +1,178 @@
+#!/usr/bin/env bash
+# Usage: git cleanup-branches [-y|--yes] [-n|--dry-run] [-f|--force] [--no-fetch]
+#
+# Deletes local branches whose work is already in the default branch, and
+# lists the ones it keeps with the reason. --force also deletes unmerged ones,
+# but never protected branches or ones checked out in a live worktree.
+set -euo pipefail
+
+assume_yes=false
+dry_run=false
+force=false
+do_fetch=true
+for arg in "$@"; do
+  case "$arg" in
+    -y|--yes) assume_yes=true ;;
+    -n|--dry-run) dry_run=true ;;
+    -f|--force) force=true ;;
+    --no-fetch) do_fetch=false ;;
+    -h|--help) sed -n '2,6p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    *) echo "unknown option: $arg" >&2; exit 2 ;;
+  esac
+done
+
+git rev-parse --git-dir >/dev/null
+
+if $do_fetch; then
+  echo "git fetch --prune origin ..." >&2
+  git fetch --prune --quiet origin
+fi
+
+default_ref=$(git symbolic-ref --quiet --short refs/remotes/origin/HEAD 2>/dev/null || true)
+if [ -z "$default_ref" ]; then
+  for c in origin/main origin/master; do
+    if git rev-parse --verify --quiet "$c" >/dev/null; then default_ref=$c; break; fi
+  done
+fi
+[ -n "$default_ref" ] || { echo "default branch を特定できません (git remote set-head origin --auto を試してください)" >&2; exit 1; }
+default_branch=${default_ref#origin/}
+
+has_gh=false
+if command -v gh >/dev/null 2>&1 && gh auth status >/dev/null 2>&1; then has_gh=true; fi
+
+# "branch<TAB>path<TAB>prunable" per worktree that has a branch checked out
+worktrees=$(git worktree list --porcelain | awk '
+  /^worktree /{path=substr($0,10); prunable=""}
+  /^branch /{branch=substr($0,19)}
+  /^prunable/{prunable="prunable"}
+  /^$/{if(branch!="") print branch "\t" path "\t" prunable; branch=""}
+  END{if(branch!="") print branch "\t" path "\t" prunable}')
+
+# "branch<TAB>reason" lines; strings instead of arrays because macOS ships
+# bash 3.2, where empty arrays trip `set -u`.
+to_delete=""
+to_keep=""
+to_force=""
+needs_worktree_prune=false
+
+add_delete() { to_delete+="$1"$'\t'"$2"$'\n'; }
+add_keep()   { to_keep+="$1"$'\t'"$2"$'\n'; }
+# Kept unless --force. Protected branches and live worktree checkouts must go
+# through add_keep instead so that --force can never reach them.
+add_unmerged() {
+  if $force; then to_force+="$1"$'\t'"$2"$'\n'; else add_keep "$1" "$2"; fi
+}
+
+# Detects squash merges offline: if a single commit holding the branch's final
+# tree would be a no-op patch on top of the default branch, the content is
+# already there. `git branch --merged` alone misses squash/rebase merges.
+squash_merged() {
+  local branch=$1 base tmp
+  base=$(git merge-base "$default_ref" "$branch") || return 1
+  tmp=$(git commit-tree "$branch^{tree}" -p "$base" -m _)
+  [[ $(git cherry "$default_ref" "$tmp") == -* ]]
+}
+
+# Asks GitHub which PRs contain the tip commit. Matching by commit rather than
+# by head branch name also covers branches like `pr-1234` made with
+# `git fetch origin pull/1234/head:pr-1234`.
+pr_state_for_commit() {
+  gh api "repos/{owner}/{repo}/commits/$1/pulls" \
+    --jq 'map(select(.merged_at != null)) + map(select(.merged_at == null and .state == "open")) + map(select(.state == "closed" and .merged_at == null))
+          | .[0] // empty
+          | "\(if .merged_at then "merged" else .state end)\t#\(.number)"' 2>/dev/null || true
+}
+
+while IFS= read -r branch; do
+  case "$branch" in
+    "$default_branch"|main|master|develop)
+      add_keep "$branch" "保護対象のブランチ"; continue ;;
+  esac
+
+  wt=$(printf '%s\n' "$worktrees" | awk -F'\t' -v b="$branch" '$1==b{print $2 "\t" $3; exit}')
+  if [ -n "$wt" ]; then
+    path=${wt%%$'\t'*}; prunable=${wt#*$'\t'}
+    if [ -n "$prunable" ]; then
+      add_unmerged "$branch" "消えた worktree に登録が残っている ($path) → git worktree prune で解除可"
+      $force && needs_worktree_prune=true
+    else
+      add_keep "$branch" "worktree でチェックアウト中 ($path)"
+    fi
+    continue
+  fi
+
+  if git merge-base --is-ancestor "$branch" "$default_ref"; then
+    add_delete "$branch" "$default_branch にマージ済み"; continue
+  fi
+
+  if squash_merged "$branch"; then
+    add_delete "$branch" "変更内容が $default_branch に取り込み済み (squash マージ等)"; continue
+  fi
+
+  sha=$(git rev-parse "$branch")
+  ahead=$(git rev-list --count "$default_ref..$branch")
+
+  pr=""
+  if $has_gh; then pr=$(pr_state_for_commit "$sha"); fi
+  state=${pr%%$'\t'*}; num=${pr#*$'\t'}
+  case "$state" in
+    merged) add_delete "$branch" "PR $num マージ済み"; continue ;;
+    open)   add_unmerged "$branch" "PR $num がオープン"; continue ;;
+    closed) add_unmerged "$branch" "PR $num はマージされずにクローズ (${ahead} commits 未マージ)"; continue ;;
+  esac
+
+  # Checked after the PR lookup: branches fetched from pull/N/head are not
+  # under refs/remotes/ yet GitHub still knows their commits.
+  if [ -z "$(git branch -r --contains "$sha" 2>/dev/null)" ]; then
+    add_unmerged "$branch" "push されていないコミットあり ($default_branch より ${ahead} commits 先行)"
+  elif ! $has_gh; then
+    add_unmerged "$branch" "未マージのコミットあり (gh が使えず PR を確認できない)"
+  else
+    add_unmerged "$branch" "未マージのコミットあり、PR なし (${ahead} commits)"
+  fi
+done < <(git for-each-ref --format='%(refname:short)' refs/heads/)
+
+print_table() {
+  if [ -z "$1" ]; then echo "  なし"; return; fi
+  printf '%s' "$1" | awk -F'\t' '
+    {name[NR]=$1; reason[NR]=$2; if(length($1)>w) w=length($1)}
+    END{for(i=1;i<=NR;i++) printf("  %-" w "s  %s\n", name[i], reason[i])}'
+}
+
+count() { printf '%s' "$1" | grep -c . || true; }
+n_delete=$(count "$to_delete")
+n_keep=$(count "$to_keep")
+n_force=$(count "$to_force")
+n_total=$((n_delete + n_force))
+
+echo
+echo "削除できるブランチ ($n_delete):"
+print_table "$to_delete"
+if $force; then
+  echo
+  echo "--force で削除する未マージのブランチ ($n_force):"
+  print_table "$to_force"
+fi
+echo
+echo "残すブランチ ($n_keep):"
+print_table "$to_keep"
+echo
+
+[ "$n_total" -gt 0 ] || exit 0
+$dry_run && exit 0
+
+if ! $assume_yes; then
+  if [ "$n_force" -gt 0 ]; then
+    echo "注意: 未マージの $n_force 件は、削除するとコミットが失われる可能性があります (削除後に表示される SHA と git reflog で戻せます)"
+  fi
+  read -r -p "上記 $n_total 件を削除しますか? [y/N] " answer
+  [[ $answer == [yY]* ]] || { echo "中止しました"; exit 0; }
+fi
+
+# git refuses to delete a branch still registered to a worktree, even when the
+# worktree directory is gone.
+if $needs_worktree_prune; then git worktree prune; fi
+
+# -D because squash-merged branches are not ancestors of the default branch,
+# so -d would refuse them even though their content is merged.
+printf '%s%s' "$to_delete" "$to_force" | cut -f1 | xargs git branch -D
