@@ -19,6 +19,8 @@ brew "docker-compose"
 brew "docker-credential-helper"
 # Simple, fast and user-friendly alternative to find
 brew "fd"
+# Play, record, convert, and stream select audio and video codecs
+brew "ffmpeg"
 # Command-line fuzzy finder written in Go
 brew "fzf"
 # GitHub command-line tool
@@ -35,6 +37,8 @@ brew "grep"
 brew "helix"
 # Agent multiplexer that lives in your terminal
 brew "herdr"
+# Review-first terminal diff viewer for agent-authored changesets
+brew "hunk"
 # Lightweight and flexible command-line JSON processor
 brew "jq"
 # Simple terminal UI for git commands
@@ -74,6 +78,8 @@ cask "font-noto-sans-mono-cjk-jp"
 cask "font-symbols-only-nerd-font"
 # Terminal emulator that uses platform-native UI and GPU acceleration
 cask "ghostty"
+# Desktop app for terminals and coding agents
+cask "herdr-app"
 # Open-source screen recorder built with web technology
 cask "kap"
 # Keyboard customiser
